@@ -1,0 +1,35 @@
+FROM --platform=linux/amd64 node:14-alpine AS development
+
+ENV NODE_ENV development
+
+# Add a work directory
+WORKDIR /app
+
+# Copy package.json and package-lock.json if available
+COPY package.json .
+
+# Install dependencies, including `graphql` (forcefully if needed)
+RUN npm install
+
+# Copy app files
+COPY . .
+
+# Optional backend URL baked into the bundle at build time (falls back to the default in App.js when empty).
+ARG REACT_APP_API_URL=""
+ENV REACT_APP_API_URL=$REACT_APP_API_URL
+# Optional Keycloak client ID (falls back to the default in Keycloak.js when empty).
+ARG REACT_APP_KEYCLOAK_CLIENT_ID=""
+ENV REACT_APP_KEYCLOAK_CLIENT_ID=$REACT_APP_KEYCLOAK_CLIENT_ID
+
+# Build for production.
+RUN npm run build --production
+
+# Install `serve` to run the application.
+RUN npm install -g serve
+
+# Expose port
+EXPOSE 3000
+
+# Start the application using `serve`
+CMD ["serve", "-s", "build"]
+

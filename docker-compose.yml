@@ -1,0 +1,35 @@
+# Same project name as the standalone backend stack, so existing containers and volumes are reused.
+name: aggregator-backend
+
+# Runs both tools:
+#   - Backend (FastAPI + MinIO + PostgreSQL): defined in aggregator-backend-main/docker-compose.yml
+#   - Dashboard (React):                      built from aggregator_dash-main/Dockerfile.kub
+#
+#   docker compose up -d --build
+#
+# Dashboard: http://localhost:3000   API docs: http://localhost:8000/docs
+# Backend settings are read from aggregator-backend-main/.env (same as running the backend alone).
+
+include:
+  - path: ./aggregator-backend-main/docker-compose.yml
+    project_directory: ./aggregator-backend-main
+    env_file: ./aggregator-backend-main/.env
+
+services:
+  dashboard:
+    build:
+      context: ./aggregator_dash-main
+      dockerfile: Dockerfile.kub
+      args:
+        # Baked into the JS bundle at build time and used by the browser, so it must be a host-reachable URL.
+        REACT_APP_API_URL: ${DASHBOARD_API_URL:-http://localhost:8000}
+        # The production client rejects http://localhost:3000 as a redirect URI; the dev client is meant for local use.
+        REACT_APP_KEYCLOAK_CLIENT_ID: ${DASHBOARD_KEYCLOAK_CLIENT_ID:-aggregator_dev}
+    container_name: react-dashboard
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    depends_on:
+      - api
+    networks:
+      - aggregator-network
