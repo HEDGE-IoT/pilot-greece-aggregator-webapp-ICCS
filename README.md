@@ -314,7 +314,8 @@ Aggregator Platform/
 
 - [Backend README](aggregator-backend-main/README.md) – models, optimizer parameters and configuration
 - [Dashboard README](aggregator_dash-main/README.md) – standalone deployment with Nginx Proxy Manager and Keycloak notes
-- **API Documentation**: [http://localhost:8000/docs](http://localhost:8000/docs) (FastAPI Swagger UI)
+- **API Documentation**: [http://localhost:8000/docs](http://localhost:8000/docs), [https://aggregator.hedgeiot.epu.ntua.gr/api/docs#/] (FastAPI Swagger UI)
+
 
 ---
 
