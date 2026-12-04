@@ -330,7 +330,7 @@ Aggregator Platform/
 ## Contact
 
 **Corresponding Author**: Nickie Gkolia
-**Email**: [gpapias@epu.ntua.gr](mailto:ngkolia@epu.ntua.gr)  
+**Email**: [ngkolia@epu.ntua.gr](mailto:ngkolia@epu.ntua.gr)  
 **Institution**: National Technical University of Athens, Greece  
 **Laboratory**: [Decision Support Systems Laboratory](https://www.epu.ntua.gr)
 
