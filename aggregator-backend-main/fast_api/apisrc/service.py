@@ -10,6 +10,9 @@ from sqlalchemy.exc import SQLAlchemyError
 from typing import List, Optional, Dict, Any, Tuple
 from pydantic import BaseModel, Field, validator
 from datetime import datetime, timezone, timedelta, date
+from functools import lru_cache
+from urllib.parse import urlencode
+from urllib.request import urlopen
 import numpy as np
 import joblib
 import io
@@ -56,15 +59,12 @@ import requests
 from bs4 import BeautifulSoup
 import pickle
 
-
-
 # MinIO configuration
 MINIO_URL = os.getenv("MINIO_URL", "localhost:9000")
-MINIO_ACCESS_KEY = os.getenv("MINIO_ACCESS_KEY", "accessminio")
-MINIO_SECRET_KEY = os.getenv("MINIO_SECRET_KEY", "secretminio")
+MINIO_ACCESS_KEY = os.getenv("MINIO_ACCESS_KEY", "access")
+MINIO_SECRET_KEY = os.getenv("MINIO_SECRET_KEY", "secret")
 MINIO_BUCKET = os.getenv("MINIO_BUCKET", "mlflow-bucket")
 
-# The Minio client expects a bare host:port, not a URL with a scheme
 _minio_secure_from_scheme = None
 if "://" in MINIO_URL:
     _scheme, MINIO_URL = MINIO_URL.split("://", 1)
@@ -6058,77 +6058,587 @@ def transform_dedie_pv_features(
     return transformed
 
 
-async def train_dedie_pv_model(house_ids: List[str]):
-    raw_frames = []
-    feature_frames = []
-    for house_id in house_ids:
-        raw_frame, _ = load_dedie_pv_house(house_id)
-        feature_frame = create_dedie_pv_features(raw_frame)
-        if len(feature_frame) <= PV_DEDIE_LOOK_BACK + 1:
-            raise HTTPException(status_code=400, detail=f"Not enough Dedie data for house {house_id}")
-        raw_frames.append(raw_frame)
-        feature_frames.append(feature_frame)
+# Direct, capacity-normalized DEDIE PV BiLSTM (standalone v13 input schema).
+_DEDIE_PV_INTERVAL = pd.Timedelta(minutes=15)
+_DEDIE_PV_WEATHER_MODEL = "ecmwf_ifs"
+_DEDIE_PV_ZONE = "Europe/Athens"
+_DEDIE_PV_H5_METADATA = "dedie_v13_metadata"
+_dedie_v13_training_lock = asyncio.Lock()
 
-    feature_columns = feature_frames[0].columns.tolist()
-    target_scaler = MinMaxScaler().fit(pd.concat(frame[["production_pu"]] for frame in feature_frames))
-    feature_columns_only = [column for column in feature_columns if column != "production_pu"]
-    feature_scaler = MinMaxScaler().fit(pd.concat(frame[feature_columns_only] for frame in feature_frames))
 
-    X_parts, y_parts = [], []
-    for frame in feature_frames:
-        transformed = transform_dedie_pv_features(frame, target_scaler, feature_scaler, feature_columns)
-        X, y = create_pv_sequences(
-            transformed.rename(columns={"production_pu": "production_kwh"}),
-            PV_DEDIE_LOOK_BACK,
-        )
-        X_parts.append(X)
-        y_parts.append(y)
+def _dedie_v13_fail(message, status=400):
+    raise HTTPException(status_code=status, detail=message)
 
-    X = np.concatenate(X_parts).reshape(-1, PV_DEDIE_LOOK_BACK, len(feature_columns))
-    y = np.concatenate(y_parts)
-    split_idx = int(len(X) * 0.9)
-    X_train, y_train = X[:split_idx], y[:split_idx]
-    X_val, y_val = X[split_idx:], y[split_idx:]
 
-    model = Sequential([
-        Bidirectional(LSTM(128, activation="tanh", return_sequences=True),
-                      input_shape=(PV_DEDIE_LOOK_BACK, X.shape[2])),
-        Bidirectional(LSTM(64, activation="tanh", return_sequences=False)),
-        Dropout(0.2),
-        Dense(1)
-    ])
-    model.compile(optimizer=Adam(learning_rate=0.001), loss="mean_squared_error")
-    early_stop = EarlyStopping(monitor="val_loss", patience=5, restore_best_weights=True)
-    model.fit(X_train, y_train, epochs=50, batch_size=16,
-              validation_data=(X_val, y_val), callbacks=[early_stop], verbose=0)
+def _dedie_v13_utc(timestamps, zone):
+    stamps = pd.DatetimeIndex(timestamps)
+    if stamps.tz is None:
+        stamps = stamps.tz_localize(zone, ambiguous="NaT", nonexistent="NaT")
+    return stamps.tz_convert("UTC")
 
-    y_pred_val = model.predict(X_val, verbose=0)
-    y_pred_inv = target_scaler.inverse_transform(y_pred_val).flatten()
-    y_val_inv = target_scaler.inverse_transform(y_val).flatten()
-    mae = mean_absolute_error(y_val_inv, y_pred_inv)
+def _dedie_v13_meter_series(frame, zone):
+    stamps = _dedie_v13_utc(frame.timestamp, zone)
+    return pd.Series(frame.energy_kwh.to_numpy()[stamps.notna()], index=stamps.dropna())
 
-    with NamedTemporaryFile(suffix=".h5", delete=True) as tmp:
-        model.save(tmp.name)
-        tmp.seek(0)
-        await put_object_to_minio(MINIO_BUCKET, PV_DEDIE_MODEL_KEY, tmp.read())
+@lru_cache(maxsize=64)
+def _dedie_v13_irradiance_table(latitude, longitude, start, end, lead, refresh):
+    if lead < 0:
+        endpoint, model, column = "archive-api.open-meteo.com/v1/archive", "era5", "shortwave_radiation"
+    elif lead > 0:
+        endpoint, model = "previous-runs-api.open-meteo.com/v1/forecast", _DEDIE_PV_WEATHER_MODEL
+        column = f"shortwave_radiation_previous_day{lead}"
+    else:
+        endpoint, model, column = "api.open-meteo.com/v1/forecast", _DEDIE_PV_WEATHER_MODEL, "shortwave_radiation"
+    args = {"latitude": latitude, "longitude": longitude, "start_date": start, "end_date": end,
+            "hourly": column, "timezone": "UTC", "timeformat": "unixtime", "models": model}
+    with urlopen(f"https://{endpoint}?" + urlencode(args), timeout=30) as response:
+        hourly = json.load(response)["hourly"]
+    return pd.Series(hourly[column], index=pd.to_datetime(hourly["time"], unit="s", utc=True), dtype=float)
 
-    await put_object_to_minio(MINIO_BUCKET, PV_DEDIE_SCALER_TARGET_KEY, target_scaler)
-    await put_object_to_minio(MINIO_BUCKET, PV_DEDIE_SCALER_FEATURES_KEY, feature_scaler)
-    await put_object_to_minio(MINIO_BUCKET, PV_DEDIE_FEATURE_NAMES_KEY, feature_columns)
-    await put_object_to_minio(MINIO_BUCKET, PV_DEDIE_HOUSES_KEY, json.dumps(house_ids).encode("utf-8"))
-    mae_buffer = io.BytesIO()
-    joblib.dump(mae, mae_buffer)
-    mae_buffer.seek(0)
-    await put_object_to_minio(MINIO_BUCKET, PV_DEDIE_MAE_KEY, mae_buffer.read())
+def _dedie_v13_radiation(stamps, coordinates, origin=None, *, historical=False, allow_missing=False):
+    # The provider labels hourly _dedie_v13_radiation averages at the end of the measured hour.
+    # Request UTC dates even when the forecast window starts at Athens midnight.
+    hours = (stamps.tz_convert("UTC") + _DEDIE_PV_INTERVAL / 2).ceil("h")
+    now = pd.Timestamp.now(tz="UTC")
+    live = origin is not None and origin >= now - pd.Timedelta(minutes=30)
+    lead = -1 if historical else (0 if live else 1)
+    if origin is not None and not live and not historical:
+        lead = max(1, int(np.ceil((hours.max() - origin) / pd.Timedelta(days=1))))
+    if lead > 7:
+        raise ValueError("Archived weather supports a maximum forecast window of seven days.")
+    args = (coordinates["latitude"], coordinates["longitude"],
+            str(hours.min().date()), str(hours.max().date()), lead)
+    data = _dedie_v13_irradiance_table(*args, str(now.floor("15min")) if live else None)
+    values = data.reindex(hours).to_numpy()
+    if not allow_missing and not np.isfinite(values).all():
+        raise ValueError("No complete forecast irradiance coverage for the requested period.")
+    return np.maximum(values, 0), lead
 
-    return {
-        "message": "Dedie PV model trained.",
-        "trained_houses": house_ids,
-        "model_type": "pv_dedie_global",
-        "training_samples": int(len(X_train)),
-        "validation_samples": int(len(X_val)),
-        "mae_per_unit": round(float(mae), 6),
+def _dedie_v13_local_days(stamps, zone):
+    return stamps.tz_convert(zone).tz_localize(None).normalize()
+
+def _dedie_v13_test_days(meters, coordinates, zone, cutoff, *, stable_limit=1, excluded=()):
+    complete = None
+    for meter in meters.values():
+        day_counts = pd.Series(1, index=_dedie_v13_local_days(meter.index, zone)).groupby(level=0).sum()
+        # With a normal 96-interval day we can score the exact same prior-day slots.
+        available = set(day_counts[day_counts == 96].index)
+        complete = available if complete is None else complete & available
+    eligible = complete.difference(pd.to_datetime(list(excluded)))
+    candidates = sorted(day for day in eligible
+                        if day - pd.Timedelta(days=1) in eligible
+                        and day.tz_localize(zone) + pd.DateOffset(days=1) <= cutoff)
+    if len(candidates) < 12:
+        _dedie_v13_fail("Need at least 12 complete days before validation to reserve independent weather test days.")
+    first, last = candidates[0], candidates[-1]
+    stamps = pd.date_range((first - pd.Timedelta(days=1)).tz_localize(zone),
+                           (last + pd.Timedelta(days=1)).tz_localize(zone), freq=_DEDIE_PV_INTERVAL, inclusive="left")
+    try:
+        irradiance, _ = _dedie_v13_radiation(stamps, coordinates)
+    except (OSError, ValueError, KeyError) as exc:
+        _dedie_v13_fail(f"Cannot prepare archived PV irradiance to select test dates: {exc}", 503)
+    totals = pd.Series(irradiance, index=_dedie_v13_local_days(stamps, zone)).groupby(level=0).sum()
+    changes = totals.pct_change(fill_method=None).reindex(candidates).dropna()
+    production_changes = pd.concat([
+        meter.groupby(_dedie_v13_local_days(meter.index, zone)).sum().asfreq("D").pct_change(fill_method=None).abs()
+        for meter in meters.values()
+    ], axis=1).max(axis=1, skipna=False)
+    stable = changes[changes.abs() <= 0.05]
+    stable_order = production_changes.reindex(stable.index).dropna().sort_values(kind="stable")
+    selections = {}
+    groups = (("falling_irradiance", changes[changes < -0.05].sort_values()),
+              ("rising_irradiance", changes[changes > 0.05].sort_values(ascending=False)),
+              ("stable_irradiance", stable_order))
+    for label, days in groups:
+        remaining = stable_limit if label == "stable_irradiance" else 1
+        for day in days.index:
+            if all(abs((day - picked).days) >= 4 for picked in selections):
+                selections[day] = {"weather_group": label,
+                                   "forecast_irradiance_change_percent": float(100 * changes.loc[day])}
+                remaining -= 1
+                if remaining == 0:
+                    break
+    if not selections:
+        _dedie_v13_fail("No complete test days with available archived irradiance.")
+    return {day.date().isoformat(): info for day, info in sorted(selections.items())}
+
+def _dedie_v13_weather_sample_weights(stamps, irradiance, zone):
+    days = _dedie_v13_local_days(stamps, zone)
+    hourly = pd.Series(irradiance, index=days)
+    daily = hourly.groupby(level=0).sum()
+    prior = daily.reindex(daily.index - pd.Timedelta(days=1)).to_numpy()
+    change = np.abs(daily.to_numpy() - prior) / np.maximum(prior, 1)
+    weights = pd.Series(1 + np.clip(np.nan_to_num(change, nan=0.0) * 2, 0, 1.5), index=daily.index)
+    return weights.reindex(days).to_numpy(dtype=np.float32)
+
+def _dedie_v13_history_input(readings, energy_scale):
+    available = np.isfinite(readings)
+    return np.stack((np.where(available, readings / energy_scale, 0), available), axis=-1).astype(np.float32)
+
+def _dedie_v13_training_windows(meter, daylight, zone, cutoff, reserved, horizon):
+    stamps = meter.index
+    step = _DEDIE_PV_INTERVAL.value
+    local = stamps.tz_convert(zone)
+    on_hour = local.minute == 0
+    if horizon == 96:
+        midnight = local[on_hour & (local.hour == 0)]
+        next_midnight = midnight.tz_localize(None) + pd.DateOffset(days=1)
+        full_day = next_midnight.tz_localize(zone).asi8 - midnight.asi8 == 96 * step
+        origins = midnight.asi8[full_day]
+    else:
+        origins = stamps.asi8[on_hour]
+    leads = np.broadcast_to(np.arange(horizon), (len(origins), horizon))
+    targets = origins[:, None] + leads * step
+    ids = stamps.get_indexer(pd.to_datetime(targets.ravel(), utc=True)).reshape(targets.shape)
+    past = origins[:, None] - np.arange(PV_DEDIE_LOOK_BACK, 0, -1) * step
+    past_ids = stamps.get_indexer(pd.to_datetime(past.ravel(), utc=True)).reshape(past.shape)
+    indexed = ids.clip(0)
+    blocked = _dedie_v13_local_days(stamps, zone).isin(pd.to_datetime(list(reserved)))
+    fit = targets[:, -1] < cutoff.value
+    validation = targets[:, 0] >= cutoff.value
+    safe = np.all((ids >= 0) & ~blocked[indexed], axis=1)
+    safe &= ~np.any((past_ids >= 0) & blocked[past_ids.clip(0)], axis=1)
+    mask = daylight[indexed]
+    keep = safe & (fit | validation) & mask.any(axis=1)
+    return indexed[keep], past_ids[keep], leads[keep], mask[keep], fit[keep]
+
+
+def _dedie_v13_future_input(values, positions, leads):
+    return np.concatenate((values[positions], (leads[..., None] + 1) / 96), axis=-1).astype(np.float32)
+
+def _dedie_v13_prior_day_input(meter, target_times, origins, zone, energy_scale, reserved=()):
+    local_previous = target_times.tz_convert(zone).tz_localize(None) - pd.Timedelta(days=1)
+    prior = local_previous.tz_localize(zone, ambiguous="NaT", nonexistent="NaT").tz_convert("UTC")
+    readings = meter.reindex(prior).to_numpy()
+    available = prior.notna() & (prior < origins)
+    available &= ~local_previous.normalize().isin(pd.to_datetime(list(reserved)))
+    return _dedie_v13_history_input(np.where(available, readings, np.nan), energy_scale)
+
+def _dedie_v13_build_model(tf):
+    keras = tf.keras
+    history = keras.Input(shape=(PV_DEDIE_LOOK_BACK, 2), name="history")
+    future = keras.Input(shape=(None, 8), name="future")
+    recent = keras.layers.Bidirectional(keras.layers.LSTM(24))(history)
+    weather_path = keras.layers.Bidirectional(keras.layers.LSTM(24, return_sequences=True))(future)
+    recent = keras.layers.Reshape((1, 48))(recent)
+    # Broadcast the encoded history across the requested time axis.
+    repeated = keras.layers.Add()([recent, keras.layers.Rescaling(0)(weather_path)])
+    joined = keras.layers.Concatenate()([repeated, weather_path, future])
+    joined = keras.layers.Dense(32, activation="relu")(joined)
+    energy = keras.layers.Dense(1, activation="softplus",
+                               bias_initializer=keras.initializers.Constant(-2))(joined)
+    return keras.Model({"history": history, "future": future}, energy)
+
+
+def _dedie_v13_sun(stamps, coordinates):
+    """Approximate geometric solar elevation and azimuth from UTC timestamps."""
+    times = stamps.tz_convert("UTC")
+    hour = times.hour.to_numpy() + times.minute.to_numpy() / 60 + times.second.to_numpy() / 3600
+    days = np.where(times.is_leap_year, 366, 365)
+    angle = 2 * np.pi / days * (times.dayofyear.to_numpy() - 1 + (hour - 12) / 24)
+    eqtime = 229.18 * (.000075 + .001868*np.cos(angle) - .032077*np.sin(angle)
+                       - .014615*np.cos(2*angle) - .040849*np.sin(2*angle))
+    decl = (.006918 - .399912*np.cos(angle) + .070257*np.sin(angle) - .006758*np.cos(2*angle)
+            + .000907*np.sin(2*angle) - .002697*np.cos(3*angle) + .00148*np.sin(3*angle))
+    latitude = np.deg2rad(coordinates["latitude"])
+    hour_angle = np.deg2rad((hour*60 + eqtime + 4*coordinates["longitude"]) / 4 - 180)
+    elevation = np.sin(latitude)*np.sin(decl) + np.cos(latitude)*np.cos(decl)*np.cos(hour_angle)
+    azimuth = np.arctan2(np.sin(hour_angle),
+                        np.cos(hour_angle)*np.sin(latitude) - np.tan(decl)*np.cos(latitude)) + np.pi
+    return elevation, azimuth
+
+
+def _dedie_v13_context(stamps, coordinates, irradiance, capacity, maximum):
+    midpoint, azimuth = _dedie_v13_sun(stamps + _DEDIE_PV_INTERVAL/2, coordinates)
+    start, _ = _dedie_v13_sun(stamps, coordinates)
+    end, _ = _dedie_v13_sun(stamps + _DEDIE_PV_INTERVAL, coordinates)
+    features = np.column_stack((irradiance/1000, midpoint, np.sin(azimuth), np.cos(azimuth),
+                                np.full(len(stamps), capacity/maximum))).astype(np.float32)
+    return features, np.maximum.reduce([start, midpoint, end]) > 0
+
+
+def _dedie_v13_meter(house_id):
+    frame, capacity = load_dedie_pv_house(house_id)
+    return _dedie_v13_meter_series(
+        frame.reset_index().assign(energy_kwh=frame.production_pu.to_numpy()*capacity), _DEDIE_PV_ZONE), capacity
+
+
+def _dedie_v13_train(house_ids):
+    import tensorflow as tf
+
+    meters = {}
+    capacities = {}
+    for key in house_ids:
+        meters[key], capacities[key] = _dedie_v13_meter(key)
+    maximum = max(load_dedie_pv_capacity_map().values())
+    common_start = max(meter.index.min() for meter in meters.values())
+    common_end = min(meter.index.max() for meter in meters.values())
+    if not common_start < common_end:
+        _dedie_v13_fail("Selected sites need overlapping PV history.")
+    cutoff = common_start + (common_end-common_start)*.9
+    coordinates = {"latitude": 37.88333, "longitude": 23.93333}
+    excluded_outages = ("2026-05-02",)
+    reserved = _dedie_v13_test_days(meters, coordinates, _DEDIE_PV_ZONE, cutoff, stable_limit=3,
+                                   excluded=excluded_outages)
+    excluded = set(reserved).union(excluded_outages)
+    calibration_start = (cutoff + (common_end - cutoff) * .75).tz_convert(_DEDIE_PV_ZONE).normalize()
+    fitting = {horizon: [] for horizon in (4, 8, 96)}
+    validating = {horizon: [] for horizon in fitting}
+    calibration_rows = {}
+    reserved_dates = pd.to_datetime(list(reserved))
+    normalized = pd.concat({key: meter / (capacities[key] / 4) for key, meter in meters.items()}, axis=1)
+    peer_production = (normalized > .03).sum(axis=1)
+    for key, meter in meters.items():
+        stamps = meter.index
+        irradiance, _ = _dedie_v13_radiation(stamps, coordinates)
+        historical, _ = _dedie_v13_radiation(stamps, coordinates, historical=True)
+        forecast_values, daylight = _dedie_v13_context(stamps, coordinates, irradiance, capacities[key], maximum)
+        observed_values = forecast_values.copy()
+        observed_values[:, 0] = historical / 1000
+        weather_weights = _dedie_v13_weather_sample_weights(stamps, irradiance, _DEDIE_PV_ZONE)
+        scale = capacities[key] / 4
+        readings = meter.to_numpy()
+        issue = np.zeros(len(stamps), dtype=bool)
+        suspect = ((readings / scale <= .001) & (historical >= 150) &
+                   (peer_production.reindex(stamps, fill_value=0).to_numpy() >= 3))
+        starts, ends = np.flatnonzero(np.diff(np.r_[False, suspect, False])).reshape(-1, 2).T
+        for start, end in zip(starts, ends):
+            if end - start >= 16 and stamps[end - 1] - stamps[start] == (end - start - 1) * _DEDIE_PV_INTERVAL:
+                issue[start:end] = True
+        for horizon in fitting:
+            targets, past, leads, daylight_mask, fit = _dedie_v13_training_windows(
+                meter, daylight, _DEDIE_PV_ZONE, cutoff, excluded, horizon)
+            within = ~fit & (stamps.asi8[targets[:, -1]] <= common_end.value)
+            val = within & (stamps.asi8[targets[:, -1]] < calibration_start.value)
+            history = _dedie_v13_history_input(np.where(past >= 0, readings[past.clip(0)], np.nan), scale)
+            history[np.flatnonzero(fit)[::10]] = 0
+            origins = stamps[targets[:, 0]]
+            previous = _dedie_v13_prior_day_input(meter, stamps[targets.ravel()],
+                        origins.repeat(horizon), _DEDIE_PV_ZONE, scale, excluded)
+            previous = previous.reshape(len(targets), horizon, 2)
+            future = np.concatenate((_dedie_v13_future_input(forecast_values, targets, leads), previous), axis=-1)
+            observed = np.concatenate((_dedie_v13_future_input(observed_values, targets, leads), previous), axis=-1)
+            y = (readings[targets] / scale).astype(np.float32)[..., None]
+            weights = daylight_mask.astype(np.float32)
+            fitting[horizon].append((history[fit], future[fit], observed[fit], y[fit],
+                                     (weights * weather_weights[targets])[fit]))
+            validating[horizon].append((history[val], future[val], y[val], weights[val]))
+            # Use the reserved days for MAE. Retain the late calibration split
+            # as a fallback if a horizon has no usable reserved windows.
+            held_targets, held_past, held_leads, held_daylight, _ = _dedie_v13_training_windows(
+                meter, daylight, _DEDIE_PV_ZONE, cutoff, excluded_outages, horizon)
+            local = stamps[held_targets[:, 0]].tz_convert(_DEDIE_PV_ZONE)
+            held_days = local.tz_localize(None).normalize()
+            use = held_days.isin(reserved_dates)
+            if horizon == 8:
+                use &= local.hour % 2 == 0
+            held_targets, held_past, held_leads, held_daylight = (
+                array[use] for array in (held_targets, held_past, held_leads, held_daylight))
+            if len(held_targets):
+                held_origins = stamps[held_targets[:, 0]]
+                held_history = _dedie_v13_history_input(
+                    np.where(held_past >= 0, readings[held_past.clip(0)], np.nan), scale)
+                held_prior = _dedie_v13_prior_day_input(
+                    meter, stamps[held_targets.ravel()], held_origins.repeat(horizon),
+                    _DEDIE_PV_ZONE, scale, excluded_outages).reshape(-1, horizon, 2)
+                held_future = np.concatenate((_dedie_v13_future_input(forecast_values, held_targets, held_leads),
+                                              held_prior), axis=-1)
+                held_actual = (readings[held_targets] / scale).astype(np.float32)[..., None]
+                calibration_rows[key, horizon] = (held_history, held_future, held_actual,
+                    stamps.asi8[held_targets] // _DEDIE_PV_INTERVAL.value, held_leads,
+                    held_daylight & ~issue[held_targets], scale)
+            else:
+                calibrate = within & (stamps.asi8[targets[:, 0]] >= calibration_start.value)
+                calibration_rows[key, horizon] = (history[calibrate], future[calibrate], y[calibrate],
+                    stamps.asi8[targets[calibrate]] // _DEDIE_PV_INTERVAL.value, leads[calibrate],
+                    daylight_mask[calibrate] & ~issue[targets[calibrate]], scale)
+
+    fitting = {horizon: tuple(map(np.concatenate, zip(*rows))) for horizon, rows in fitting.items()}
+    validating = {horizon: tuple(map(np.concatenate, zip(*rows))) for horizon, rows in validating.items()}
+    for horizon in fitting:
+        if not len(fitting[horizon][0]) or not len(validating[horizon][0]):
+            _dedie_v13_fail(f"Need complete {horizon}-interval windows before and after the validation cutoff.")
+
+    def dataset(groups, *, observed=False, training=False):
+        batches = []
+        for rows in groups.values():
+            hist, future = rows[:2]
+            if observed:
+                future = rows[2]
+            labels, weights = rows[-2:]
+            part = tf.data.Dataset.from_tensor_slices(({"history": hist, "future": future}, labels, weights))
+            if training:
+                part = part.shuffle(min(len(labels), 4096), seed=42)
+            batches.append(part.batch(256))
+        if training:
+            count = sum(int(part.cardinality()) for part in batches)
+            mixed = tf.data.Dataset.sample_from_datasets(batches, seed=42, stop_on_empty_dataset=False)
+            return mixed.apply(tf.data.experimental.assert_cardinality(count))
+        return batches[0].concatenate(batches[1]).concatenate(batches[2])
+
+    tf.keras.utils.set_random_seed(42)
+    model = _dedie_v13_build_model(tf)
+    model.compile(optimizer="adam", loss="mae")
+    first = model.fit(dataset(fitting, observed=True, training=True), epochs=10, verbose=0)
+    model.compile(optimizer=tf.keras.optimizers.Adam(.0005), loss="mae", weighted_metrics=[])
+    stop = tf.keras.callbacks.EarlyStopping(monitor="val_loss", patience=5, restore_best_weights=True)
+    second = model.fit(dataset(fitting, training=True), validation_data=dataset(validating),
+                       epochs=40, callbacks=[stop], verbose=2)
+    if stop.best_weights is not None:
+        model.set_weights(stop.best_weights)
+    residuals = {key: {} for key in house_ids}
+    for (key, horizon), (history, future, actual, slots, leads, daylight, scale) in calibration_rows.items():
+        if not len(actual):
+            continue
+        predicted = model.predict({"history": history, "future": future}, batch_size=256, verbose=0)
+        predicted = np.clip(predicted, 0, 1)
+        group = residuals[key].setdefault(str(horizon) if horizon < 96 else "day", {})
+        for row, col in zip(*np.nonzero(daylight)):
+            error = float((actual[row, col, 0] - predicted[row, col, 0]) * scale)
+            if np.isfinite(error):
+                group[f"{int(slots[row, col])}:{int(leads[row, col])}"] = round(error, 5)
+    metadata = {
+        "interval_calibration": {"method": "mae", "reserved_dates": list(reserved),
+                                 "fallback_starts_at": calibration_start.isoformat()},
+        "excluded_outage_dates": list(excluded_outages),
+        "model_schema": "standalone-weather-bilstm-pv-v13", "trained_houses": house_ids,
+        "capacity_kw": capacities, "maximum_capacity_kw": maximum, "weather_location": coordinates,
+        "forecast_sequence": "continuous",
+        "training_samples": sum(len(rows[0]) for rows in fitting.values()),
+        "validation_samples": sum(len(rows[0]) for rows in validating.values()), "test_days": reserved,
+        "epochs_completed": len(first.history["loss"]) + len(second.history["loss"]),
     }
+    # Keep weights and metadata in a single object so concurrent readers see a consistent model.
+    buffer = io.BytesIO()
+    with h5py.File(buffer, "w") as artifact:
+        model.save(artifact, include_optimizer=False)
+        artifact.attrs[_DEDIE_PV_H5_METADATA] = json.dumps(metadata)
+        serialized = np.frombuffer(json.dumps(residuals, allow_nan=False).encode(), dtype=np.uint8)
+        artifact.create_dataset("dedie_interval_residuals", data=serialized, compression="gzip")
+    return buffer.getvalue(), metadata
+
+
+async def train_dedie_pv_model(house_ids: List[str]):
+    if _dedie_v13_training_lock.locked():
+        _dedie_v13_fail("DEDIE PV training is already running.", 409)
+    async with _dedie_v13_training_lock:
+        try:
+            data, metadata = await asyncio.to_thread(_dedie_v13_train, house_ids)
+            await asyncio.to_thread(minio_client.put_object, MINIO_BUCKET, PV_DEDIE_MODEL_KEY,
+                                    io.BytesIO(data), len(data), content_type="application/x-hdf5")
+        except HTTPException:
+            raise
+        except (OSError, ValueError, KeyError) as exc:
+            _dedie_v13_fail(f"Cannot prepare DEDIE PV training: {exc}", 503)
+    return {"message": "Dedie PV model trained.", **metadata}
+
+
+def _dedie_v13_load():
+    try:
+        response = minio_client.get_object(MINIO_BUCKET, PV_DEDIE_MODEL_KEY)
+    except S3Error as exc:
+        if exc.code in ("NoSuchKey", "NoSuchBucket"):
+            _dedie_v13_fail("Train the DEDIE PV model first.", 409)
+        raise
+    try:
+        data = response.read()
+    finally:
+        response.close()
+        response.release_conn()
+    with h5py.File(io.BytesIO(data), "r") as artifact:
+        info = artifact.attrs.get(_DEDIE_PV_H5_METADATA)
+        if info is None:
+            return None, None
+        metadata = json.loads(info)
+        if "dedie_interval_residuals" in artifact:
+            metadata["interval_residuals_kwh"] = json.loads(artifact["dedie_interval_residuals"][:].tobytes())
+        return load_model(artifact, compile=False), metadata
+
+
+def _dedie_v13_window(start, intervals):
+    if start is None:
+        tomorrow = pd.Timestamp.now(tz=_DEDIE_PV_ZONE).normalize() + pd.DateOffset(days=1)
+        first = tomorrow
+    else:
+        try:
+            first = pd.Timestamp(start)
+            first = first.tz_localize(_DEDIE_PV_ZONE, ambiguous="NaT", nonexistent="NaT") if first.tzinfo is None else first.tz_convert(_DEDIE_PV_ZONE)
+            if pd.isna(first) or first.tz_convert("UTC") != first.tz_convert("UTC").floor("15min"):
+                raise ValueError("Not a quarter-hour boundary.")
+        except (TypeError, ValueError):
+            _dedie_v13_fail("Use an ISO date/time aligned to a quarter-hour for start. Include the UTC offset for an ambiguous local time.")
+    if intervals is not None:
+        return pd.date_range(first, periods=intervals, freq=_DEDIE_PV_INTERVAL)
+    end = first.normalize() + pd.DateOffset(days=1)
+    return pd.date_range(first, end, freq=_DEDIE_PV_INTERVAL, inclusive="left")
+
+
+def _dedie_v13_add_bounds(individual, combined, capacities, targets, daylight, metadata):
+    residuals = metadata.get("interval_residuals_kwh")
+    if not residuals:
+        return
+    count = len(targets)
+    mode = "4" if count <= 4 else "8" if count <= 8 else "day"
+    elevation = np.maximum.reduce([
+        _dedie_v13_sun(targets + offset, metadata["weather_location"])[0]
+        for offset in (pd.Timedelta(0), _DEDIE_PV_INTERVAL / 2, _DEDIE_PV_INTERVAL)
+    ])
+    taper = np.clip(elevation / np.sin(np.deg2rad(25)), 0, 1)
+    series = [([key], rows) for key, rows in individual.items()]
+    series.append((list(individual), combined))
+    for keys, rows in series:
+        limit = sum(capacities[key] for key in keys) / 4
+        tables = [residuals.get(key, {}).get(mode, {}) for key in keys]
+        method = metadata.get("interval_calibration", {}).get("method")
+        if method == "mae":
+            absolute_errors = []
+            for pair in sorted(set().union(*tables)):
+                matched = [(key, table[pair]) for key, table in zip(keys, tables) if pair in table]
+                matched_capacity = sum(capacities[key] for key, _ in matched) / 4
+                if matched_capacity >= .75 * limit:
+                    # Use partial fleet observations when they cover most capacity.
+                    absolute_errors.append(abs(sum(error for _, error in matched)) * limit / matched_capacity)
+            fallback = float(np.mean(absolute_errors)) if len(absolute_errors) >= 30 else None
+            margins, anchors = {}, []
+        else:
+            aligned = set(tables[0]).intersection(*tables[1:])
+            buckets = {}
+            # Sum signed site errors at a common target and lead before taking magnitudes.
+            for pair in sorted(aligned):
+                lead = int(pair.split(":")[1])
+                buckets.setdefault(lead // 8, []).append(abs(sum(table[pair] for table in tables)))
+            pooled = [error for errors in buckets.values() for error in errors]
+            fallback = np.quantile(pooled, .8) if len(pooled) >= 30 else None
+            margins = {bucket: np.quantile(errors, .8) for bucket, errors in buckets.items() if len(errors) >= 30}
+            anchors = sorted(margins)
+        for lead, (row, lit) in enumerate(zip(rows, daylight)):
+            row["lower_bound"] = row["upper_bound"] = None
+            if not lit:
+                row["lower_bound"] = row["upper_bound"] = 0.0
+                continue
+            if lead >= 96:
+                continue
+            margin = (np.interp(lead, [bucket * 8 + 3.5 for bucket in anchors], [margins[bucket] for bucket in anchors])
+                      if anchors else fallback)
+            if margin is not None:
+                width = margin * taper[lead]
+                prediction = row["forecasted_production_kwh"]
+                row["lower_bound"] = float(np.clip(prediction - width, 0, limit))
+                row["upper_bound"] = float(np.clip(prediction + width, 0, limit))
+
+
+def _dedie_v13_forecast(model, metadata, house_ids, stamps, include_actuals):
+    targets = stamps.tz_convert("UTC")
+    origin = targets[0]
+    coordinates = metadata["weather_location"]
+    irradiance, lead = _dedie_v13_radiation(targets, coordinates, origin)
+    sequence = metadata.get("forecast_sequence", "eight_interval_blocks")
+    if sequence == "continuous":
+        positions = np.arange(len(stamps))[None, :]
+    else:
+        block = PV_DEDIE_FORECAST_HORIZON
+        padded_length = ((len(stamps) + block - 1) // block) * block
+        positions = np.minimum(np.arange(padded_length), len(stamps) - 1).reshape(-1, block)
+    individual, actuals = {}, {}
+    reading_counts, capacities = {}, {}
+    for key in house_ids:
+        meter, capacity = _dedie_v13_meter(key)
+        capacity = metadata["capacity_kw"].get(key, capacity)
+        capacities[key] = capacity
+        history = meter.loc[meter.index < origin]
+        previous = pd.date_range(end=origin-_DEDIE_PV_INTERVAL, periods=PV_DEDIE_LOOK_BACK, freq=_DEDIE_PV_INTERVAL)
+        readings = history.reindex(previous).to_numpy()
+        reading_counts[key] = int(np.isfinite(readings).sum())
+        scale = capacity/4
+        values, daylight = _dedie_v13_context(targets, coordinates, irradiance, capacity, metadata["maximum_capacity_kw"])
+        future = _dedie_v13_future_input(values, positions, positions)
+        prior = _dedie_v13_prior_day_input(history, targets[positions.ravel()], origin, _DEDIE_PV_ZONE, scale)
+        inputs = {"history": np.repeat(_dedie_v13_history_input(readings, scale)[None], len(positions), axis=0),
+                  "future": np.concatenate((future, prior.reshape(*positions.shape, 2)), axis=-1)}
+        output = model(inputs, training=False).numpy().ravel()[:len(stamps)]*scale
+        if not np.isfinite(output).all():
+            _dedie_v13_fail(f"Nonfinite DEDIE model output for site {key}.", 500)
+        if sequence == "continuous":
+            np.clip(output, 0, scale, out=output)
+        output[~daylight] = 0
+        individual[key] = output
+        if include_actuals:
+            actuals[key] = meter.reindex(targets).to_numpy()
+
+    def points(values, measured=None):
+        rows = [{"step": i+1, "timestamp": stamp.isoformat(),
+                 "forecasted_production_kwh": round(float(values[i]), 4)} for i, stamp in enumerate(stamps)]
+        if measured is not None:
+            for row, value in zip(rows, measured):
+                row["actual_kwh"] = float(value) if np.isfinite(value) else None
+        return rows
+
+    combined = points(np.sum(list(individual.values()), axis=0),
+                      np.sum(list(actuals.values()), axis=0) if actuals else None)
+    individual_points = {key: points(values, actuals.get(key)) for key, values in individual.items()}
+    _dedie_v13_add_bounds(individual_points, combined, capacities, targets, daylight, metadata)
+    result = {"model_schema": metadata["model_schema"], "house_ids": house_ids,
+              "trained_houses": metadata["trained_houses"], "signal": "active-",
+              "forecast": combined, "combined": combined, "start": stamps[0].isoformat(),
+              "intervals": len(stamps), "recent_readings_used": reading_counts,
+              "forecast_sequence": sequence,
+              "archived_forecast_lead_days": lead or None,
+              "individual": individual_points}
+    if metadata.get("interval_calibration", {}).get("method") == "mae":
+        result["margin_method"] = "mae"
+    if len(house_ids) == 1:
+        result.update(house_id=house_ids[0], capacity_kw=metadata["capacity_kw"].get(house_ids[0])
+                      or load_dedie_pv_capacity_map()[house_ids[0]])
+    return result
+
+
+async def _dedie_pv_result(house_id, house_ids, start, intervals, *, plot=False):
+    if house_id and house_ids:
+        _dedie_v13_fail("Use house_id or house_ids.")
+    selection = next((value.strip() for value in (house_ids, house_id) if value and value.strip()), None)
+    model, metadata = await asyncio.to_thread(_dedie_v13_load)
+    if model is None:
+        if start is not None or intervals is not None or (selection and ("," in selection or selection.lower() == "all")):
+            _dedie_v13_fail("Train the v13 DEDIE model to request custom windows or multiple sites.", 409)
+        if plot:
+            return await plot_dedie_pv_model(selection)
+        if not selection:
+            _dedie_v13_fail("Select a house or train v13 to forecast all trained houses.")
+        return await forecast_dedie_pv_model(selection, 96)
+    keys = parse_dedie_house_ids(selection) if selection else metadata["trained_houses"]
+    try:
+        result = await asyncio.to_thread(_dedie_v13_forecast, model, metadata, keys,
+                                         _dedie_v13_window(start, intervals), plot)
+    except (OSError, ValueError, KeyError) as exc:
+        _dedie_v13_fail(f"Cannot prepare DEDIE forecast: {exc}", 503)
+    if not plot:
+        return result
+    fig = go.Figure()
+    for label, rows in [("Combined", result["combined"]), *result["individual"].items()]:
+        visible = True if label == "Combined" else "legendonly"
+        times = [point["timestamp"] for point in rows]
+        if any(point.get("upper_bound") is not None for point in rows):
+            for field in ("lower_bound", "upper_bound"):
+                fig.add_scatter(x=times, y=[point.get(field) for point in rows], mode="lines",
+                                line=dict(width=0), hoverinfo="skip", showlegend=False,
+                                fill="tonexty" if field == "upper_bound" else None,
+                                fillcolor="rgba(37, 99, 235, 0.20)", legendgroup=label, visible=visible)
+        fig.add_scatter(x=times, y=[point["forecasted_production_kwh"] for point in rows],
+                        name=f"{label} forecast", line=dict(color="#2563eb"),
+                        legendgroup=label, visible=visible)
+        if any(point["actual_kwh"] is not None for point in rows):
+            fig.add_scatter(x=times, y=[point["actual_kwh"] for point in rows],
+                            name=f"{label} actual", line=dict(color="#c26413"),
+                            legendgroup=label, visible=visible, showlegend=label == "Combined")
+    title = "DEDIE PV production"
+    if any(point.get("upper_bound") is not None for point in result["combined"]):
+        title += (" with MAE margin" if metadata.get("interval_calibration", {}).get("method") == "mae"
+                  else " with 80% prediction band")
+    fig.update_layout(template="plotly_white", hovermode="x unified", title=title,
+                      xaxis_title="Athens time", yaxis_title="kWh per 15 minutes")
+    output = os.path.join(os.path.dirname(__file__), "pv_dedie_predictions.html")
+    await asyncio.to_thread(fig.write_html, output)
+    return {"saved": output, "plotted_houses": keys, **result}
 
 
 async def forecast_dedie_pv_model(
@@ -6248,38 +6758,19 @@ async def train_pv_model(
     dedie: bool = Query(False, description="Use Dedie active- PV data instead of StoreNet."),
     house_ids: Optional[str] = Query(
         None,
-        description="Comma-separated Dedie PV houses, or 'all', required when dedie=true.",
+        description="Comma-separated DEDIE site IDs, all, or omit to train all DEDIE sites.",
     ),
 ):
-    """
-    Train a recursive Bi-LSTM model for PV production forecasting.
+    """Train PV forecasting. With dedie=true, train the direct v13 BiLSTM.
 
-    Uses the StoreNet Dingle H1 dataset (minute-resolution PV + weather),
-    resampled to 15-minute intervals. Integrates solar irradiance (`soltot`),
-    temperature (`drybulb`), wind speed (`speed`), rain, and cloud base height (`cbl`)
-    as weather features alongside engineered lag and rolling statistics.
-
-    ### Model Architecture
-    - Bidirectional LSTM × 3 layers (200 → 100 → 50 units)
-    - Dropout 0.2
-    - Dense(1) — single-step output for recursive inference
-
-    ### Returns
-    ```json
-    {
-      "message": "PV model trained.",
-      "mse": 0.0021,
-      "mae": 0.0312,
-      "mape": 8.4,
-      "r2": 0.89
-    }
-    ```
+    For DEDIE, omit house_ids or use all for every site. A comma-separated
+    list trains the shared model on those sites. Actual PV readings are
+    the target. Training uses historical irradiance first, then archived
+    forecast irradiance, with reserved test days and chronological validation.
     """
     try:
         if dedie:
-            if not house_ids:
-                raise HTTPException(status_code=400, detail="house_ids is required when dedie=true")
-            selected_houses = parse_dedie_house_ids(house_ids)
+            selected_houses = parse_dedie_house_ids(house_ids.strip() if house_ids and house_ids.strip() else "all")
             return await train_dedie_pv_model(selected_houses)
 
         df = load_pv_csv()
@@ -6348,45 +6839,27 @@ async def train_pv_model(
             "r2":   round(r2,   4)
         }
 
+    except HTTPException:
+        raise
     except Exception as e:
         return {"error": str(e)}
 
 # ─── FORECAST ────────────────────────────────────────────────────
 @app.get("/pv/forecast", tags=["PV Production Forecasting"])
 async def forecast_pv(
-    dedie: bool = Query(False, description="Use the Dedie PV model."),
-    house_id: Optional[str] = Query(
-        None,
-        description="Dedie house to forecast, required when dedie=true.",
-    ),
+    dedie: bool = Query(False, description="Use the DEDIE PV model."),
+    house_id: Optional[str] = Query(None, description="Single DEDIE site, kept for existing callers."),
+    house_ids: Optional[str] = Query(None, description="Comma-separated DEDIE site IDs or all; omit for trained sites."),
+    start: Optional[str] = Query(None, description="First interval, ISO date/time in Athens unless offset supplied."),
+    intervals: Optional[int] = Query(None, ge=1, le=100, description="Number of 15-minute intervals; omit for the rest of the day."),
 ):
-    """
-    Generate a fixed 24-hour recursive PV production forecast using the trained Bi-LSTM model.
-
-    Loads the last 15-minute intervals from the DEDIE data,
-    applies the stored scalers, and predicts 96 consecutive 15-minute steps
-    following the latest dataset observation.
-    Returns each step with confidence bounds derived from validation MAE.
-
-    ### Example Response
-    ```json
-    {
-      "forecast": [
-        {
-          "step": 1,
-          "forecasted_production_kwh": 0.312,
-          "lower_bound": 0.281,
-          "upper_bound": 0.343
-        }
-      ]
-    }
-    ```
-    """
+    """Forecast production for a window. With no window, forecast tomorrow in Athens."""
     try:
         if dedie:
-            if not house_id:
-                raise HTTPException(status_code=400, detail="house_id is required when dedie=true")
-            return await forecast_dedie_pv_model(house_id, 96)
+            return await _dedie_pv_result(house_id, house_ids, start, intervals)
+        if house_ids or start is not None or intervals is not None:
+            _dedie_v13_fail("Custom windows and multiple sites require dedie=true.")
+        horizon = 96
 
         model             = await get_object_from_minio(MINIO_BUCKET, PV_MODEL_KEY)
         pv_target_scaler  = await get_object_from_minio(MINIO_BUCKET, PV_SCALER_TARGET_KEY)
@@ -6427,25 +6900,26 @@ async def forecast_pv(
             ]
         }
 
+    except HTTPException:
+        raise
     except Exception as e:
         return {"error": str(e)}
 
 # ─── PLOT ─────────────────────────────────────────────────────────
 @app.get("/pv/plot", tags=["PV Production Forecasting"])
 async def plot_pv(
-    dedie: bool = Query(False, description="Plot validation for the active Dedie PV model."),
-    house_id: Optional[str] = Query(
-        None,
-        description="Dedie house to plot; omit to plot all houses used for training.",
-    ),
+    dedie: bool = Query(False, description="Use the DEDIE PV model."),
+    house_id: Optional[str] = Query(None, description="Single DEDIE site, kept for existing callers."),
+    house_ids: Optional[str] = Query(None, description="Comma-separated DEDIE site IDs or all; omit for trained sites."),
+    start: Optional[str] = Query(None, description="First interval, ISO date/time in Athens unless offset supplied."),
+    intervals: Optional[int] = Query(None, ge=1, le=100, description="Number of 15-minute intervals; omit for the rest of the day."),
 ):
-    """
-    Generate an interactive Plotly chart (Predicted vs Actual) for the PV model
-    validation set and save it as `pv_predictions.html` in the apisrc directory.
-    """
+    """Save an interactive forecast/actual plot for the same window and sites."""
     try:
         if dedie:
-            return await plot_dedie_pv_model(house_id)
+            return await _dedie_pv_result(house_id, house_ids, start, intervals, plot=True)
+        if house_ids or start is not None or intervals is not None:
+            _dedie_v13_fail("Custom windows and multiple sites require dedie=true.")
 
         model             = await get_object_from_minio(MINIO_BUCKET, PV_MODEL_KEY)
         pv_target_scaler  = await get_object_from_minio(MINIO_BUCKET, PV_SCALER_TARGET_KEY)
@@ -6483,8 +6957,11 @@ async def plot_pv(
 
         return {"saved": output_path}
 
+    except HTTPException:
+        raise
     except Exception as e:
         return {"error": str(e)}
+
 
 
 # ═══════════════════════════════════════════════════════════════════

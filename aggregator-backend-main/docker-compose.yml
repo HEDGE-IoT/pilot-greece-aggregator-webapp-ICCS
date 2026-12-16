@@ -18,8 +18,8 @@ services:
     ports:
       - "9001:9000"
     environment:
-      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:-accessminio}
-      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:-secretminio}
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:-access}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:-secret}
     command: server /data
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
@@ -36,12 +36,12 @@ services:
     depends_on:
       - s3
     environment:
-      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:-accessminio}
-      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:-secretminio}
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:-access}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:-secret}
     entrypoint: >
       /bin/sh -c '
       sleep 5;
-      /usr/bin/mc config host add s3 http://s3:9000 ${MINIO_ACCESS_KEY:-accessminio} ${MINIO_SECRET_KEY:-secretminio} --api S3v4;
+      /usr/bin/mc config host add s3 http://s3:9000 ${MINIO_ACCESS_KEY:-access} ${MINIO_SECRET_KEY:-secret} --api S3v4;
       [[ ! -z "`/usr/bin/mc ls s3 | grep ${MINIO_BUCKET:-mlflow-bucket}`" ]] || /usr/bin/mc mb s3/${MINIO_BUCKET:-mlflow-bucket};
       /usr/bin/mc policy download s3/${MINIO_BUCKET:-mlflow-bucket};
       /usr/bin/mc policy set public s3/${MINIO_BUCKET:-mlflow-bucket};
@@ -86,8 +86,8 @@ services:
       # Use the S3 API port (9000), NOT the web console port (9001).
       # e.g. MINIO_URL=http://hedgeiotdata.epu.ntua.gr:9000
       MINIO_URL: ${MINIO_URL:-s3:9000}
-      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:-accessminio}
-      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:-secretminio}
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:-access}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:-secret}
       MINIO_BUCKET: ${MINIO_BUCKET:-mlflow-bucket}
       
       # Primary EHS PostgreSQL (source of quarterly_data / device readings).
